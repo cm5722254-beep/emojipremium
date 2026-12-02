@@ -1,0 +1,10 @@
+services:
+  bot:
+    build: .
+    container_name: telegram-custom-emoji-bot
+    env_file:
+      - .env
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped
+    stop_grace_period: 15s
