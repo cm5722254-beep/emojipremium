@@ -8,7 +8,7 @@ import shutil
 from pathlib import Path
 
 from aiogram import Bot, F, Router
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command, CommandObject
 from aiogram.fsm.context import FSMContext
 from aiogram.types import (
@@ -36,6 +36,7 @@ from bot.handlers.common import (
 from bot.handlers.media import AlbumCollector
 from bot.i18n import t
 from bot.premium_emojis import pe, pe_id
+from bot.services.converter import MAX_WEBM_BYTES, MediaConverter, to_emoji_webm
 from bot.services.exporter import create_pack_zip, export_telegram_pack_zip
 from bot.services.telegram_packs import (
     MAX_PACK_TITLE_LEN,
@@ -359,6 +360,7 @@ def create_router() -> Router:
         bot_username: str,
         user_locks: UserLockRegistry,
         album_collector: AlbumCollector | None = None,
+        converter: MediaConverter | None = None,
     ) -> None:
         user = message.from_user
         assert user is not None
@@ -396,6 +398,23 @@ def create_router() -> Router:
             for entry in items_raw[:MAX_STICKERS_PER_PACK]:
                 path = Path(entry["file_path"])
                 if path.is_file():
+                    # Safety guard: ensure any queued video WEBM complies with Telegram's 64 KiB custom_emoji cap
+                    if entry["sticker_format"] == "video" and path.stat().st_size > MAX_WEBM_BYTES:
+                        reenc_path = path.with_name(f"reenc_{path.name}")
+                        try:
+                            await to_emoji_webm(
+                                path,
+                                reenc_path,
+                                bg_mode="off",
+                                ffmpeg_bin=converter.ffmpeg_bin if converter else None,
+                                ffprobe_bin=converter.ffprobe_bin if converter else None,
+                                timeout_sec=converter.timeout_sec if converter else 60,
+                                semaphore=converter.semaphore if converter else None,
+                            )
+                            shutil.move(str(reenc_path), str(path))
+                        except Exception as exc:
+                            logger.warning("Pre-upload WEBM shrink failed for %s: %s", path.name, exc)
+                            reenc_path.unlink(missing_ok=True)
                     specs.append(
                         StickerUploadSpec(
                             file_path=path,
@@ -491,6 +510,7 @@ def create_router() -> Router:
                     )
 
                 zip_specs = summary.uploaded_specs or specs
+                session_dir.mkdir(parents=True, exist_ok=True)
                 zip_path = create_pack_zip(
                     session_dir / f"{summary.short_name}.zip",
                     short_name=summary.short_name,
@@ -518,7 +538,10 @@ def create_router() -> Router:
                     except TelegramBadRequest as exc:
                         logger.info("Skipping custom emoji entity preview: %s", exc)
             except PackServiceError as exc:
-                await safe_edit_text(status_msg, exc.user_message)
+                try:
+                    await status_msg.delete()
+                except TelegramAPIError:
+                    pass
                 await message.answer(
                     exc.user_message,
                     reply_markup=main_menu_keyboard(lang, start_config=start_config),

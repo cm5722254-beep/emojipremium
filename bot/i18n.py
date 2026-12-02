@@ -198,7 +198,7 @@ STRINGS: dict[str, dict[str, str]] = {
             "សូមពិនិត្យថាអ្នកបានចុច /start ជាមួយ Bot រួចហើយ។"
         ),
         "tg_err_file_too_big": (
-            f"{pe('warn')} ឯកសារធំលើសកំណត់របស់ Telegram (>256KB សម្រាប់ WEBM ឬ >512KB សម្រាប់រូបភាព)។"
+            f"{pe('warn')} ឯកសារធំលើសកំណត់របស់ Telegram (>64KB សម្រាប់ Custom Emoji WEBM/TGS ឬ >256KB សម្រាប់ Sticker)។"
         ),
         "tg_err_too_many": f"{pe('warn')} Pack នេះពេញហើយ (អតិបរមា 200 Emoji)។",
         "tg_err_user_not_started": (
@@ -431,7 +431,9 @@ STRINGS: dict[str, dict[str, str]] = {
         "tg_err_invalid_set": (
             f"{pe('alert')} Invalid pack name or set parameters (<code>{{raw}}</code>). Make sure the owner has started this bot."
         ),
-        "tg_err_file_too_big": f"{pe('warn')} Sticker file exceeds Telegram's size limits.",
+        "tg_err_file_too_big": (
+            f"{pe('warn')} Sticker file exceeds Telegram's size limits (>64KB for Custom Emoji WEBM/TGS, >256KB for video stickers)."
+        ),
         "tg_err_too_many": f"{pe('warn')} This pack has reached Telegram's 200-emoji limit.",
         "tg_err_user_not_started": f"{pe('warn')} Pack owner must start the bot first (PEER_ID_INVALID).",
         "tg_err_generic": f"{pe('alert')} Telegram API error: <code>{{raw}}</code>",

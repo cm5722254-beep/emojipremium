@@ -85,7 +85,13 @@ def test_translate_telegram_errors_to_khmer() -> None:
     msg_too_big = translate_telegram_error(
         TelegramEntityTooLarge(dummy_method, "Request Entity Too Large"), lang="km"
     )
+    assert "64KB" in msg_too_big
     assert "256KB" in msg_too_big
+
+    msg_video_big = translate_telegram_error(
+        TelegramBadRequest(dummy_method, "Bad Request: STICKER_VIDEO_BIG"), lang="km"
+    )
+    assert "64KB" in msg_video_big
 
     msg_video_err = translate_telegram_error(
         TelegramBadRequest(dummy_method, "Bad Request: STICKER_VIDEO_LONG"), lang="km"

@@ -150,7 +150,14 @@ def translate_telegram_error(exc: Exception, lang: str = DEFAULT_LANG) -> str:
     raw = str(exc)
     upper = raw.upper()
 
-    if isinstance(exc, TelegramEntityTooLarge) or "FILE_TOO_BIG" in upper or "TOO_BIG" in upper or "TOO_LARGE" in upper:
+    if (
+        isinstance(exc, TelegramEntityTooLarge)
+        or "STICKER_VIDEO_BIG" in upper
+        or "VIDEO_BIG" in upper
+        or "FILE_TOO_BIG" in upper
+        or "TOO_BIG" in upper
+        or "TOO_LARGE" in upper
+    ):
         return t("tg_err_file_too_big", lang)
     if "PREMIUM" in upper:
         return t("tg_err_premium", lang, raw=raw)
@@ -234,6 +241,17 @@ class TelegramPackService:
         *,
         lang: str = DEFAULT_LANG,
     ) -> tuple[InputSticker, str]:
+        try:
+            file_bytes = spec.file_path.stat().st_size
+        except OSError:
+            file_bytes = -1
+        logger.info(
+            "Uploading %s (%s, %d bytes) for user %s",
+            spec.file_path.name,
+            spec.sticker_format,
+            file_bytes,
+            user_id,
+        )
         uploaded = await self._with_retry(
             lambda: self.bot.upload_sticker_file(
                 user_id=user_id,

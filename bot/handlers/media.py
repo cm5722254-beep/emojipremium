@@ -273,6 +273,7 @@ async def _process_single_media(
     )
 
     try:
+        raw_path.parent.mkdir(parents=True, exist_ok=True)
         await bot.download(media.file_id, destination=raw_path)
         if not raw_path.is_file():
             raise ConversionError("Failed to download media file from Telegram")
@@ -471,6 +472,7 @@ async def _process_album_messages(
             uid = uuid.uuid4().hex[:10]
             raw_path = session_dir / f"alb_{uid}{media.extension}"
             try:
+                raw_path.parent.mkdir(parents=True, exist_ok=True)
                 await bot.download(media.file_id, destination=raw_path)
                 if not raw_path.is_file() or raw_path.stat().st_size > settings.max_file_bytes:
                     continue

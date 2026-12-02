@@ -294,6 +294,37 @@ async def test_crf_and_fps_fallback_ladder(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_noisy_3s_video_compressed_under_64kb(tmp_path: Path) -> None:
+    """High-entropy random-pixel 3s video triggers 2-pass fallback and fits under 64KB."""
+    src_mp4 = tmp_path / "random_noise.mp4"
+    out_webm = tmp_path / "noise_emoji.webm"
+    await _gen_lavfi(
+        [
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:size=120x120:rate=30:duration=3.0",
+            "-vf",
+            "geq=r='random(1)*255':g='random(2)*255':b='random(3)*255'",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            str(src_mp4),
+        ]
+    )
+
+    res = await to_emoji_webm(
+        src_mp4,
+        out_webm,
+        ffmpeg_bin=_ffmpeg(),
+        ffprobe_bin=_ffprobe(),
+    )
+    _assert_valid_webm(res)
+    assert res.size_bytes <= MAX_WEBM_BYTES
+
+
+@pytest.mark.asyncio
 async def test_auto_remove_black_background_video_and_static(tmp_path: Path) -> None:
     """Solid black outer frame on MP4/PNG is auto-removed while preserving interior dark details."""
     # 1. Static PNG with black border, green badge, and black center dot

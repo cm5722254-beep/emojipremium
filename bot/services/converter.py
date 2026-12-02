@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import gzip
 import json
+import logging
 import os
 import shutil
 import tempfile
@@ -21,16 +22,20 @@ from bot.services.bg_remover import (
     prepare_transparent_sequence,
 )
 
+logger = logging.getLogger(__name__)
+
 EMOJI_SIZE = 100
-MAX_WEBM_BYTES = 256_000
-MAX_STATIC_BYTES = 512_000
+# Telegram's live custom_emoji endpoint enforces 64 KiB (65,536 bytes) on 100x100 WEBM files
+# (STICKER_VIDEO_BIG above 64 KiB), stricter than 256 KB regular 512x512 video stickers.
+MAX_WEBM_BYTES = 64_000
+MAX_STATIC_BYTES = 64_000
 MAX_TGS_BYTES = 64 * 1024
 MAX_DURATION_SEC = 3.0
 SAFE_MAX_OUTPUT_DURATION_SEC = 2.95
 TARGET_SPEEDUP_DURATION_SEC = 2.85
 MAX_FPS = 30.0
-CRF_LADDER: tuple[int, ...] = (30, 34, 38, 42, 48, 54)
-FPS_FALLBACK_LADDER: tuple[float, ...] = (24.0, 20.0, 15.0)
+CRF_LADDER: tuple[int, ...] = (32, 38, 44, 50, 56)
+FPS_FALLBACK_LADDER: tuple[float, ...] = (20.0, 15.0, 12.0)
 
 STATIC_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp"}
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v"}
@@ -407,65 +412,67 @@ async def to_emoji_webm(
             pts_factor = None
             trim_sec = None
 
-    # Build adaptive (fps, crf) schedule:
-    # 1. Start at base_fps with CRF ladder 30 -> 34 -> 38 -> 42 -> 48 -> 54
-    # 2. If still > 256KB, drop FPS through 24 -> 20 -> 15 with higher CRF
-    attempts: list[tuple[float, int]] = [(base_fps, crf) for crf in CRF_LADDER]
+    # Build adaptive encoding schedule targeting <= max_bytes (64 KB for custom_emoji):
+    # Stage 1: CRF quality ladder at base_fps, then reduced FPS (20 -> 15 -> 12).
+    # Stage 2: If even CRF 54-56 exceeds max_bytes, use 2-pass bitrate-constrained VP9.
+    crf_attempts: list[tuple[float, int]] = [(base_fps, crf) for crf in CRF_LADDER]
     for fallback_fps in FPS_FALLBACK_LADDER:
         if fallback_fps < base_fps - 0.5:
-            for crf in (38, 42, 48, 54):
-                attempts.append((fallback_fps, crf))
+            for crf in (46, 54):
+                crf_attempts.append((fallback_fps, crf))
     if base_fps > 12.0:
-        attempts.append((12.0, 54))
-    attempts.append((10.0, 58))
+        crf_attempts.append((12.0, 54))
 
     last_err = ""
     chosen_crf: int | None = None
     fallback_dir: Path | None = None
+    passlog_dir: Path | None = None
     encode_src = seq_pattern if seq_pattern is not None else src
+    base_out_limit = trim_sec if trim_sec is not None else 2.92
+
+    def _build_input_args(source: Path, *, use_seq: bool) -> list[str]:
+        args = [resolved_ffmpeg, "-y"]
+        if use_seq:
+            args.extend(["-framerate", f"{seq_fps:.3f}"])
+        elif is_still:
+            args.extend(["-loop", "1", "-t", "0.2"])
+        elif source.suffix.lower() == ".webm":
+            args.extend(["-c:v", "libvpx-vp9"])
+        args.extend(["-i", str(source)])
+        return args
 
     try:
         async with sem:
-            for idx, (fps_val, crf) in enumerate(attempts):
+            for idx, (fps_val, crf) in enumerate(crf_attempts):
                 vf = _build_vf(
                     fps_val=1.0 if is_still else fps_val,
                     pts_factor=pts_factor,
                     trim_sec=trim_sec,
                     crop_expr=crop_expr,
                 )
-                cmd: list[str] = [resolved_ffmpeg, "-y"]
-                if seq_pattern is not None:
-                    cmd.extend(["-framerate", f"{seq_fps:.3f}"])
-                elif is_still:
-                    cmd.extend(["-loop", "1", "-t", "0.2"])
-                elif encode_src.suffix.lower() == ".webm":
-                    cmd.extend(["-c:v", "libvpx-vp9"])
-                cmd.extend(["-i", str(encode_src)])
-                out_limit = trim_sec if trim_sec is not None else 2.92
-                cmd.extend(
-                    [
-                        "-t",
-                        f"{out_limit:.3f}",
-                        "-vf",
-                        vf,
-                        "-c:v",
-                        "libvpx-vp9",
-                        "-pix_fmt",
-                        "yuva420p",
-                        "-an",
-                        "-b:v",
-                        "0",
-                        "-crf",
-                        str(crf),
-                        "-auto-alt-ref",
-                        "0",
-                        "-loop",
-                        "0",
-                        str(dst),
-                    ]
-                )
-
+                common_tail = [
+                    "-t",
+                    f"{base_out_limit:.3f}",
+                    "-vf",
+                    vf,
+                    "-c:v",
+                    "libvpx-vp9",
+                    "-pix_fmt",
+                    "yuva420p",
+                    "-an",
+                    "-b:v",
+                    "0",
+                    "-crf",
+                    str(crf),
+                    "-auto-alt-ref",
+                    "0",
+                    "-loop",
+                    "0",
+                    str(dst),
+                ]
+                cmd = _build_input_args(encode_src, use_seq=(seq_pattern is not None and encode_src == seq_pattern)) + common_tail
                 rc, _, stderr_b = await _run_subprocess(cmd, timeout_sec=timeout_sec)
+
                 if rc != 0:
                     err_text = stderr_b.decode("utf-8", errors="replace")
                     # Fallback if older ffmpeg build fails decoding animated webp directly
@@ -478,42 +485,93 @@ async def to_emoji_webm(
                     ):
                         fallback_dir = Path(tempfile.mkdtemp(prefix="webp_fallback_"))
                         encode_src = await _extract_webp_frames_to_gif(src, fallback_dir)
-                        rc, _, stderr_b = await _run_subprocess(
-                            [
-                                resolved_ffmpeg,
-                                "-y",
-                                "-i",
-                                str(encode_src),
-                                "-t",
-                                f"{out_limit:.3f}",
-                                "-vf",
-                                vf,
-                                "-c:v",
-                                "libvpx-vp9",
-                                "-pix_fmt",
-                                "yuva420p",
-                                "-an",
-                                "-b:v",
-                                "0",
-                                "-crf",
-                                str(crf),
-                                "-auto-alt-ref",
-                                "0",
-                                "-loop",
-                                "0",
-                                str(dst),
-                            ],
-                            timeout_sec=timeout_sec,
-                        )
-                        if rc == 0 and dst.is_file() and dst.stat().st_size <= max_bytes:
+                        cmd = _build_input_args(encode_src, use_seq=False) + common_tail
+                        rc, _, stderr_b = await _run_subprocess(cmd, timeout_sec=timeout_sec)
+                        if rc == 0 and dst.is_file() and 0 < dst.stat().st_size <= max_bytes:
                             chosen_crf = crf
                             break
+                        err_text = stderr_b.decode("utf-8", errors="replace")
                     last_err = err_text.strip().splitlines()[-1] if err_text.strip() else "ffmpeg error"
                     continue
 
                 if dst.is_file() and 0 < dst.stat().st_size <= max_bytes:
                     chosen_crf = crf
                     break
+
+            # Stage 2: 2-pass target-bitrate VP9 fallback for complex/noisy clips that exceed max_bytes
+            if chosen_crf is None:
+                eff_dur = (
+                    trim_sec
+                    if trim_sec is not None
+                    else (
+                        TARGET_SPEEDUP_DURATION_SEC
+                        if pts_factor is not None
+                        else min(probe.duration if probe.duration > 0 else 2.85, base_out_limit)
+                    )
+                )
+                eff_dur = max(0.4, eff_dur)
+                base_kbps = max(20, int((max_bytes * 0.80 * 8) / eff_dur / 1000))
+                bitrate_schedule: list[tuple[float, int, float]] = [
+                    (1.0 if is_still else min(base_fps, 18.0), base_kbps, base_out_limit),
+                    (1.0 if is_still else min(base_fps, 15.0), max(16, int(base_kbps * 0.78)), base_out_limit),
+                    (1.0 if is_still else min(base_fps, 12.0), max(14, int(base_kbps * 0.60)), base_out_limit),
+                    (1.0 if is_still else 10.0, max(12, int(base_kbps * 0.50)), min(base_out_limit, 2.20)),
+                    (1.0 if is_still else 8.0, 20, min(base_out_limit, 1.50)),
+                ]
+                passlog_dir = Path(tempfile.mkdtemp(prefix="vp9_pass_"))
+                pass_prefix = str(passlog_dir / "ffmpeg2pass")
+                use_seq = seq_pattern is not None and encode_src == seq_pattern
+
+                for fps_val, kbps, dur_cap in bitrate_schedule:
+                    vf = _build_vf(
+                        fps_val=fps_val,
+                        pts_factor=pts_factor,
+                        trim_sec=trim_sec,
+                        crop_expr=crop_expr,
+                    )
+                    in_args = _build_input_args(encode_src, use_seq=use_seq)
+                    rate_args = [
+                        "-t",
+                        f"{dur_cap:.3f}",
+                        "-vf",
+                        vf,
+                        "-c:v",
+                        "libvpx-vp9",
+                        "-pix_fmt",
+                        "yuva420p",
+                        "-an",
+                        "-b:v",
+                        f"{kbps}k",
+                        "-maxrate",
+                        f"{max(kbps + 4, int(kbps * 1.15))}k",
+                        "-bufsize",
+                        f"{kbps}k",
+                        "-auto-alt-ref",
+                        "0",
+                        "-passlogfile",
+                        pass_prefix,
+                    ]
+                    rc1, _, err1 = await _run_subprocess(
+                        in_args + rate_args + ["-pass", "1", "-f", "null", os.devnull],
+                        timeout_sec=timeout_sec,
+                    )
+                    if rc1 != 0:
+                        txt1 = err1.decode("utf-8", errors="replace").strip()
+                        last_err = txt1.splitlines()[-1] if txt1 else "ffmpeg pass 1 error"
+                        continue
+
+                    rc2, _, err2 = await _run_subprocess(
+                        in_args + rate_args + ["-pass", "2", "-loop", "0", str(dst)],
+                        timeout_sec=timeout_sec,
+                    )
+                    if rc2 != 0:
+                        txt2 = err2.decode("utf-8", errors="replace").strip()
+                        last_err = txt2.splitlines()[-1] if txt2 else "ffmpeg pass 2 error"
+                        continue
+
+                    if dst.is_file() and 0 < dst.stat().st_size <= max_bytes:
+                        chosen_crf = 58
+                        break
 
             if chosen_crf is None:
                 if dst.is_file() and dst.stat().st_size > max_bytes:
@@ -529,6 +587,19 @@ async def to_emoji_webm(
             max_bytes=max_bytes,
             timeout_sec=timeout_sec,
         )
+        final_size = dst.stat().st_size
+        logger.debug(
+            "Converted %s -> %s (%dx%d, %.2fs, %.1ffps, %d bytes, crf=%s, bg_removed=%s)",
+            src.name,
+            dst.name,
+            out_probe.width,
+            out_probe.height,
+            out_probe.duration,
+            out_probe.fps,
+            final_size,
+            chosen_crf,
+            bg_removed,
+        )
         return ConvertResult(
             output_path=dst,
             sticker_format="video",
@@ -536,7 +607,7 @@ async def to_emoji_webm(
             height=out_probe.height,
             duration=out_probe.duration,
             fps=out_probe.fps,
-            size_bytes=dst.stat().st_size,
+            size_bytes=final_size,
             codec_name=out_probe.codec_name,
             has_audio=out_probe.has_audio,
             crf_used=chosen_crf,
@@ -544,6 +615,8 @@ async def to_emoji_webm(
             bg_removed=bg_removed,
         )
     finally:
+        if passlog_dir is not None:
+            shutil.rmtree(passlog_dir, ignore_errors=True)
         if fallback_dir is not None:
             shutil.rmtree(fallback_dir, ignore_errors=True)
         if prep_dir is not None:
@@ -577,7 +650,7 @@ async def to_static_webp(
             offset_y = (EMOJI_SIZE - img.height) // 2
             canvas.paste(img, (offset_x, offset_y), img)
 
-            for quality in (92, 82, 70, 55, 40):
+            for quality in (92, 82, 70, 55, 40, 25):
                 canvas.save(dst, format="WEBP", quality=quality, method=6)
                 size = dst.stat().st_size
                 if size <= max_bytes:
